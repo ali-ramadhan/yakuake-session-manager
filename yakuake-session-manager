@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""
+yakuake-session - Save and restore Yakuake terminal sessions
+
+Usage:
+    yakuake-session save [filename]     Save current session
+    yakuake-session load [filename]     Load/restore session (default: latest)
+    yakuake-session list                List saved sessions
+"""
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+try:
+    import dbus
+except ImportError:
+    print("Error: dbus-python is required. Install with: pip install dbus-python", file=sys.stderr)
+    sys.exit(1)
+
+
+CONFIG_DIR = Path.home() / ".config" / "yakuake-sessions"
+VERSION = 2
+
+
+class YakuakeDBus:
+    """D-Bus interface wrapper for Yakuake."""
+
+    def __init__(self):
+        try:
+            self.bus = dbus.SessionBus()
+            self.sessions = self.bus.get_object("org.kde.yakuake", "/yakuake/sessions")
+            self.tabs = self.bus.get_object("org.kde.yakuake", "/yakuake/tabs")
+        except dbus.DBusException as e:
+            raise ConnectionError(f"Cannot connect to Yakuake. Is it running?\n{e}")
+
+    def get_session_ids(self) -> list[int]:
+        """Get list of all session (tab) IDs in visual order (left to right)."""
+        session_ids = []
+        index = 0
+        while True:
+            result = int(self.tabs.sessionAtTab(index))
+            if result == -1:
+                break
+            session_ids.append(result)
+            index += 1
+        return session_ids
+
+    def get_terminal_ids_for_session(self, session_id: int) -> list[int]:
+        """Get terminal IDs within a session."""
+        result = self.sessions.terminalIdsForSessionId(session_id)
+        if not result or result == "-1":
+            return []
+        return [int(x) for x in result.split(",")]
+
+    def get_tab_title(self, session_id: int) -> str:
+        """Get the title of a tab."""
+        return str(self.tabs.tabTitle(session_id))
+
+    def get_active_session(self) -> int:
+        """Get the currently active session ID."""
+        return int(self.sessions.activeSessionId())
+
+    def add_session(self) -> int:
+        """Create a new session (tab) and return its ID."""
+        return int(self.sessions.addSession())
+
+    def split_terminal_horizontal(self, terminal_id: int) -> int:
+        """Split terminal horizontally (left/right) and return new terminal ID."""
+        return int(self.sessions.splitTerminalLeftRight(terminal_id))
+
+    def split_terminal_vertical(self, terminal_id: int) -> int:
+        """Split terminal vertically (top/bottom) and return new terminal ID."""
+        return int(self.sessions.splitTerminalTopBottom(terminal_id))
+
+    def set_tab_title(self, session_id: int, title: str):
+        """Set the title of a tab."""
+        self.tabs.setTabTitle(session_id, title)
+
+    def raise_session(self, session_id: int):
+        """Make a session the active/focused one."""
+        self.sessions.raiseSession(session_id)
+
+
+def detect_split(terminal_count: int) -> str | None:
+    """Detect split type based on terminal count."""
+    if terminal_count == 1:
+        return None
+    elif terminal_count == 2:
+        return "horizontal"
+    else:
+        return "complex"
+
+
+def save_session(yakuake: YakuakeDBus, filename: str):
+    """Save the current Yakuake session to a file."""
+    session_ids = yakuake.get_session_ids()
+    if not session_ids:
+        print("No sessions found in Yakuake.", file=sys.stderr)
+        return False
+
+    active_session = yakuake.get_active_session()
+    active_index = session_ids.index(active_session) if active_session in session_ids else 0
+
+    sessions = []
+    for session_id in session_ids:
+        terminal_ids = yakuake.get_terminal_ids_for_session(session_id)
+        terminal_count = len(terminal_ids)
+
+        session_data = {
+            "title": yakuake.get_tab_title(session_id),
+            "terminals": terminal_count,
+        }
+
+        split_type = detect_split(terminal_count)
+        if split_type:
+            session_data["split"] = split_type
+
+        sessions.append(session_data)
+
+    data = {
+        "version": VERSION,
+        "saved_at": datetime.now().isoformat(),
+        "active_session": active_index,
+        "sessions": sessions,
+    }
+
+    filepath = Path(filename)
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(filepath, "w") as f:
+        json.dump(data, f, indent=2)
+
+    print(f"Saved {len(sessions)} session(s) to {filepath}")
+    return True
+
+
+def load_session(yakuake: YakuakeDBus, filename: str):
+    """Load and restore a Yakuake session from a file."""
+    filepath = Path(filename)
+
+    if not filepath.exists():
+        config_path = CONFIG_DIR / filename
+        if config_path.exists():
+            filepath = config_path
+        elif (CONFIG_DIR / f"{filename}.json").exists():
+            filepath = CONFIG_DIR / f"{filename}.json"
+        else:
+            print(f"Error: File not found: {filename}", file=sys.stderr)
+            return False
+
+    with open(filepath) as f:
+        data = json.load(f)
+
+    if data.get("version", 0) > VERSION:
+        print(f"Warning: Session file version {data['version']} is newer than supported ({VERSION})", file=sys.stderr)
+
+    sessions = data.get("sessions", [])
+    if not sessions:
+        print("No sessions in file.", file=sys.stderr)
+        return False
+
+    new_session_map = {}
+    warnings = []
+
+    for i, session in enumerate(sessions):
+        new_session_id = yakuake.add_session()
+        new_session_map[i] = new_session_id
+
+        terminal_ids = yakuake.get_terminal_ids_for_session(new_session_id)
+        if not terminal_ids:
+            warnings.append(f"Failed to get terminal for session {i}")
+            continue
+
+        current_terminal = terminal_ids[0]
+
+        title = session.get("title", f"Tab {i + 1}")
+        yakuake.set_tab_title(new_session_id, title)
+
+        # Handle splits
+        split_type = session.get("split")
+        terminal_count = session.get("terminals", 1)
+
+        if split_type == "horizontal" and terminal_count >= 2:
+            yakuake.split_terminal_horizontal(current_terminal)
+        elif split_type == "vertical" and terminal_count >= 2:
+            yakuake.split_terminal_vertical(current_terminal)
+        elif split_type == "complex" and terminal_count >= 2:
+            for _ in range(terminal_count - 1):
+                yakuake.split_terminal_horizontal(current_terminal)
+            warnings.append(f"Session '{title}' had complex layout, restored as horizontal splits")
+
+    # Raise the previously active session
+    active_idx = data.get("active_session", 0)
+    if active_idx in new_session_map:
+        yakuake.raise_session(new_session_map[active_idx])
+
+    print(f"Restored {len(sessions)} session(s) from {filepath}")
+    if warnings:
+        print("\nWarnings:", file=sys.stderr)
+        for w in warnings:
+            print(f"  - {w}", file=sys.stderr)
+
+    return True
+
+
+def get_latest_session() -> Path | None:
+    """Get the most recently modified session file."""
+    if not CONFIG_DIR.exists():
+        return None
+    files = list(CONFIG_DIR.glob("*.json"))
+    if not files:
+        return None
+    return max(files, key=lambda f: f.stat().st_mtime)
+
+
+def list_sessions():
+    """List saved session files."""
+    if not CONFIG_DIR.exists():
+        print(f"No saved sessions. Directory does not exist: {CONFIG_DIR}")
+        return
+
+    files = sorted(CONFIG_DIR.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+    if not files:
+        print(f"No saved sessions in {CONFIG_DIR}")
+        return
+
+    print(f"Saved sessions in {CONFIG_DIR}:\n")
+    for f in files:
+        try:
+            with open(f) as fp:
+                data = json.load(fp)
+            saved_at = data.get("saved_at", "unknown")
+            num_sessions = len(data.get("sessions", []))
+            print(f"  {f.stem}")
+            print(f"    Saved: {saved_at}")
+            print(f"    Sessions: {num_sessions}")
+            print()
+        except (json.JSONDecodeError, IOError) as e:
+            print(f"  {f.stem} (error reading: {e})")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Save and restore Yakuake terminal sessions",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s save                     Save to default location with timestamp
+  %(prog)s save myproject           Save as 'myproject.json'
+  %(prog)s save ~/backup.json       Save to specific path
+  %(prog)s load                     Load most recent session
+  %(prog)s load myproject           Load 'myproject.json' from config dir
+  %(prog)s load ~/backup.json       Load from specific path
+  %(prog)s list                     List all saved sessions
+        """,
+    )
+
+    subparsers = parser.add_subparsers(dest="command", help="Command to run")
+
+    save_parser = subparsers.add_parser("save", help="Save current session")
+    save_parser.add_argument(
+        "filename",
+        nargs="?",
+        help="Output filename (default: timestamp-based name in ~/.config/yakuake-sessions/)",
+    )
+
+    load_parser = subparsers.add_parser("load", help="Load/restore a session (non-destructive)")
+    load_parser.add_argument(
+        "filename",
+        nargs="?",
+        help="Session file to load (default: most recent session)",
+    )
+
+    subparsers.add_parser("list", help="List saved sessions")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    if args.command == "list":
+        list_sessions()
+        return
+
+    try:
+        yakuake = YakuakeDBus()
+    except ConnectionError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.command == "save":
+        if args.filename:
+            if os.path.sep in args.filename or args.filename.endswith(".json"):
+                filename = args.filename
+            else:
+                filename = str(CONFIG_DIR / f"{args.filename}.json")
+        else:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = str(CONFIG_DIR / f"session_{timestamp}.json")
+
+        success = save_session(yakuake, filename)
+        sys.exit(0 if success else 1)
+
+    elif args.command == "load":
+        if args.filename:
+            filename = args.filename
+        else:
+            latest = get_latest_session()
+            if not latest:
+                print("Error: No saved sessions found.", file=sys.stderr)
+                sys.exit(1)
+            filename = str(latest)
+        success = load_session(yakuake, filename)
+        sys.exit(0 if success else 1)
+
+
+if __name__ == "__main__":
+    main()
